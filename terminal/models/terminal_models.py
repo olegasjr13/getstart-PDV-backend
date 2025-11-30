@@ -78,6 +78,8 @@ class Terminal(models.Model):
         help_text="Se marcado, o operador deve informar a identificação do cliente para cada venda."
     )
 
+    
+
     ativo = models.BooleanField(
         default=True,
         db_index=True,

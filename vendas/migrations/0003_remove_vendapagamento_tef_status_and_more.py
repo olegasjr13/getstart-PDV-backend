@@ -50,7 +50,7 @@ class Migration(migrations.Migration):
         migrations.AlterField(
             model_name='vendapagamento',
             name='metodo_pagamento',
-            field=models.ForeignKey(help_text='Método de pagamento utilizado.', on_delete=django.db.models.deletion.PROTECT, related_name='pagamentos', to='metodoPagamento.metodopagamento'),
+            field=models.ForeignKey(help_text='Método de pagamento utilizado.', on_delete=django.db.models.deletion.PROTECT, related_name='pagamentos', to='metodoPagamento.MetodoPagamento'),
         ),
         migrations.AlterField(
             model_name='vendapagamento',

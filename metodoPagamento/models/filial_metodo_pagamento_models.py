@@ -4,6 +4,8 @@ import uuid
 
 from django.db import models
 
+from metodoPagamento.models.metodo_pagamento_models import MetodoPagamento
+
 
 class FilialMetodoPagamento(models.Model):
     """
@@ -28,7 +30,7 @@ class FilialMetodoPagamento(models.Model):
     )
 
     metodo_pagamento = models.ForeignKey(
-        "metodoPagamento.MetodoPagamento",
+        MetodoPagamento,
         on_delete=models.CASCADE,
         related_name="metodos_pagamento_filiais",
         help_text="Método de pagamento disponível nesta filial.",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import logging
 from typing import Optional, Union
 from uuid import UUID
@@ -9,6 +10,8 @@ from uuid import UUID
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
+from impressao.models.impressao_models import TipoDocumentoImpressao
+from impressao.services.cupom_service import solicitar_impressao_cupom_venda
 from vendas.models.venda_models import Venda, VendaStatus
 from usuario.models.usuario_models import User
 from vendas.services.venda_state_machine import VendaStateMachine  # NOVO IMPORT
@@ -93,6 +96,65 @@ def finalizar_venda_e_emitir_nfce(
             .select_related("filial", "terminal")
             .get(pk=venda.pk)
         )
+
+        # Não permitir emissão se a venda ainda tiver saldo em aberto.
+        saldo_a_pagar = getattr(venda_db, "saldo_a_pagar", None)
+        if saldo_a_pagar is None:
+            # fallback defensivo se for propriedade calculada
+            total_liquido = getattr(venda_db, "total_liquido", Decimal("0.00"))
+            total_pago = getattr(venda_db, "total_pago", Decimal("0.00"))
+            saldo_a_pagar = total_liquido - total_pago
+
+        if saldo_a_pagar > 0:
+            raise ValidationError(
+                "Venda com saldo em aberto não pode emitir NFC-e. "
+                f"Saldo pendente: {saldo_a_pagar}"
+            )
+
+        # ------------------------------------------------------------------
+        # Valida flags do terminal: CPF, identificação e vendedor obrigatórios
+        # ------------------------------------------------------------------
+        terminal = venda_db.terminal
+
+        # CPF obrigatório
+        if getattr(terminal, "solicita_cpf_cliente", False):
+            if not getattr(venda_db, "cpf_na_nota", None):
+                logger.info(
+                    "Bloqueando emissão NFC-e: terminal exige CPF do cliente. "
+                    "venda_id=%s terminal_id=%s",
+                    venda_db.id,
+                    terminal.id,
+                )
+                raise ValidationError(
+                    "CPF do cliente é obrigatório para emissão fiscal neste terminal."
+                )
+
+        # Identificação do cliente obrigatória
+        if getattr(terminal, "solicita_identificacao_cliente", False):
+            if not getattr(venda_db, "identificacao_cliente", None):
+                logger.info(
+                    "Bloqueando emissão NFC-e: terminal exige identificação do cliente. "
+                    "venda_id=%s terminal_id=%s",
+                    venda_db.id,
+                    terminal.id,
+                )
+                raise ValidationError(
+                    "Identificação do cliente é obrigatória para emissão fiscal "
+                    "neste terminal."
+                )
+
+        # Vendedor obrigatório
+        if getattr(terminal, "solicita_vendedor", False):
+            if getattr(venda_db, "vendedor_id", None) is None:
+                logger.info(
+                    "Bloqueando emissão NFC-e: terminal exige vendedor. "
+                    "venda_id=%s terminal_id=%s",
+                    venda_db.id,
+                    terminal.id,
+                )
+                raise ValidationError(
+                    "Vendedor é obrigatório para emissão fiscal neste terminal."
+                )
 
         # Re-checa idempotência dentro do lock
         if venda_db.status == VendaStatus.FINALIZADA:
@@ -217,5 +279,33 @@ def finalizar_venda_e_emitir_nfce(
     # ------------------------------------------------------------------
     if erro_interno is not None:
         raise erro_interno
+
+    # ------------------------------------------------------------------
+    # Se a venda foi FINALIZADA (NFC-e AUTORIZADA), registra pedido de
+    # impressão de cupom de venda de forma idempotente.
+    # ------------------------------------------------------------------
+    try:
+        if (
+            nfce_doc is not None
+            and venda_db.status == VendaStatus.FINALIZADA
+            and getattr(venda_db, "documento_fiscal_tipo", None) == "NFCE"
+        ):
+            solicitar_impressao_cupom_venda(
+                venda=venda_db,
+                nfce=nfce_doc,
+                tipo_documento=TipoDocumentoImpressao.CUPOM_FISCAL,
+                via=1,
+                reimpressao=False,
+                request_id=str(request_id) if request_id is not None else None,
+            )
+    except Exception:
+        # Não podemos deixar a impressão derrubar o fluxo fiscal;
+        # apenas logamos o erro. Auditoria posterior verá o problema.
+        logger.exception(
+            "Falha ao registrar pedido de impressão de cupom de venda. "
+            "venda_id=%s request_id=%s",
+            venda_db.id,
+            request_id,
+        )
 
     return nfce_doc

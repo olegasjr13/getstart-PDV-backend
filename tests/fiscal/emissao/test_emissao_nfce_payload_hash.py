@@ -8,7 +8,8 @@ from django.apps import apps
 from django_tenants.utils import schema_context
 
 from fiscal.sefaz_clients import SefazTechnicalError
-from fiscal.services.emissao_service import emitir_nfce, _hash_payload
+from fiscal.services.emissao_service import _hash_payload, emitir_nfce
+
 
 
 def _get_models():

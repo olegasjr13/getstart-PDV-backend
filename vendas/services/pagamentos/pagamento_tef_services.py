@@ -8,6 +8,7 @@ from django.db import transaction
 from django.core.exceptions import ValidationError
 
 from tef.models.tef_transacao_models import TefTransacao
+from tef.sanitizer import sanitize_tef_payload
 from vendas.models.venda_models import Venda, VendaStatus
 from vendas.models.venda_pagamentos_models import VendaPagamento, StatusPagamento
 from metodoPagamento.models.metodo_pagamento_models import MetodoPagamento
@@ -115,6 +116,9 @@ def iniciar_pagamento_tef_com_cliente(
     )
 
     # Cria ou atualiza TefTransacao associada
+    raw_request_sanitized = sanitize_tef_payload(result.raw_request)
+    raw_response_sanitized = sanitize_tef_payload(result.raw_response)
+
     transacao, _created = TefTransacao.objects.get_or_create(
         pagamento=pagamento,
         defaults={
@@ -125,8 +129,9 @@ def iniciar_pagamento_tef_com_cliente(
             "nsu_host": result.nsu_host,
             "codigo_retorno": result.codigo_retorno,
             "mensagem_retorno": result.mensagem_retorno,
-            "raw_request": result.raw_request,
-            "raw_response": result.raw_response,
+            "valor_transacao": result.valor_transacao,
+            "raw_request": raw_request_sanitized,
+            "raw_response": raw_response_sanitized,
         },
     )
 
@@ -136,8 +141,8 @@ def iniciar_pagamento_tef_com_cliente(
         transacao.nsu_host = result.nsu_host
         transacao.codigo_retorno = result.codigo_retorno
         transacao.mensagem_retorno = result.mensagem_retorno
-        transacao.raw_request = result.raw_request
-        transacao.raw_response = result.raw_response
+        transacao.raw_request = raw_request_sanitized
+        transacao.raw_response = raw_response_sanitized
         transacao.save(
             update_fields=[
                 "nsu_sitef",
@@ -155,14 +160,16 @@ def iniciar_pagamento_tef_com_cliente(
 
 def registrar_auditoria_tef(*, pagamento, retorno):
     from django.apps import apps
+
     AuditoriaTef = apps.get_model("pagamentos", "AuditoriaTef")
+    raw_sanitized = sanitize_tef_payload(retorno)
+
     AuditoriaTef.objects.create(
         pagamento=pagamento,
         venda_id=pagamento.venda_id,
         tenant_id=pagamento.venda.tenant_id,
-        raw=retorno
+        raw=raw_sanitized,
     )
-
 
 def processar_retorno_tef(*, pagamento, retorno_tef):
     """

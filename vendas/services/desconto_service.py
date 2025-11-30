@@ -270,6 +270,32 @@ class DescontoService:
         if valor_desconto == D("0.00"):
             return venda
 
+        # ------------------------------------------------------------------
+        # ANTI-FRAUDE: impedir segundo desconto total na mesma venda
+        # ------------------------------------------------------------------
+        valor_global_existente = getattr(venda, "percentual_desconto_global", None)
+
+        if valor_global_existente is not None and valor_global_existente > D("0.00"):
+            # Já existe um desconto global registrado; segunda tentativa é bloqueada
+            # Aqui usamos a mesma exceção do resto do service
+            from vendas.services.exceptions import DescontoNaoPermitidoError
+
+            raise DescontoNaoPermitidoError(
+                "Já existe desconto total aplicado nesta venda. "
+                "Não é permitido aplicar um segundo desconto global."
+            )
+
+        # Anti-fraude: não permitir aplicar desconto total mais de uma vez
+        # na mesma venda. Se já existe um percentual global registrado,
+        # é sinal de que já houve desconto total.
+        percentual_atual = getattr(venda, "percentual_desconto_global", None)
+        if percentual_atual is not None and percentual_atual != D("0.00"):
+            raise DescontoNaoPermitidoError(
+                "Já existe desconto total aplicado nesta venda. "
+                "Para alterar, remova o desconto anterior ou reabra a venda.",
+                percentual_solicitado=valor_desconto,
+            )
+
         itens = list(venda.itens.all())
         if not itens:
             raise ValueError("Não é possível aplicar desconto total em uma venda sem itens.")
@@ -289,10 +315,26 @@ class DescontoService:
         # Desconto total em relação ao total da venda (percentual equivalente)
         percentual_equivalente = (abs(valor_desconto) / total_bruto) * D("100")
 
+        # Armazena o percentual de desconto global para fins de auditoria/antifraude
+        if hasattr(venda, "percentual_desconto_global"):
+            venda.percentual_desconto_global = percentual_equivalente
+
         # Motivo é obrigatório para qualquer desconto > 0 (mesma regra do item)
         if percentual_equivalente > D("0.00") and motivo is None:
             # mesmo erro usado em aplicar_desconto_item
             raise MotivoDescontoObrigatorioError()
+        
+                # ------------------------------------------------------------------
+        # Persistir percentual global (para auditoria/antifraude)
+        # ------------------------------------------------------------------
+        if percentual_equivalente > D("0.00"):
+            percentual_equivalente = percentual_equivalente.quantize(
+                D("0.01"), rounding=ROUND_HALF_UP
+            )
+            venda.percentual_desconto_global = percentual_equivalente
+            if salvar:
+                venda.save(update_fields=["percentual_desconto_global"])
+
 
         # ------------------------------------------------------------------
         # Validação dos limites de desconto, reaproveitando a lógica existente
@@ -387,7 +429,7 @@ class DescontoService:
             else:
                 item.percentual_desconto_aplicado = D("0.00")
 
-            item.motivo_desconto = motivo
+            item.motivo_desconto = motivo.id
             item.desconto_aprovado_por = aprovador
 
             item.save(
@@ -532,7 +574,7 @@ class DescontoService:
         # Atualizar campos do item
         item.percentual_desconto_aplicado = percentual_desconto_aplicado
         item.total_liquido = valor_liquido
-        item.motivo_desconto = motivo
+        item.motivo_desconto = motivo.id
 
         # Quem aprovou?
         if nivel == "aprovador" and aprovador is not None:
@@ -591,6 +633,9 @@ class DescontoService:
         venda.total_liquido = total_liquido
 
         if salvar:
-            venda.save(update_fields=["total_bruto", "total_desconto", "total_liquido"])
+            update_fields = ["total_bruto", "total_desconto", "total_liquido"]
+            if hasattr(venda, "percentual_desconto_global"):
+                update_fields.append("percentual_desconto_global")
+            venda.save(update_fields=update_fields)
 
         return venda

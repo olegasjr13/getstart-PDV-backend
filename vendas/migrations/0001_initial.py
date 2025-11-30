@@ -77,7 +77,7 @@ class Migration(migrations.Migration):
                 ('utiliza_tef', models.BooleanField(default=False, help_text='Snapshot de se o método utilizava TEF no momento do pagamento.')),
                 ('tef_status', models.CharField(blank=True, help_text='Status TEF resumido para este pagamento (APROVADO, NEGADO, ERRO, NAO_APLICA).', max_length=20, null=True)),
                 ('created_at', models.DateTimeField(auto_now_add=True)),
-                ('metodo_pagamento', models.ForeignKey(help_text='Método de pagamento utilizado.', on_delete=django.db.models.deletion.PROTECT, related_name='pagamentos_venda', to='metodoPagamento.metodopagamento')),
+                ('metodo_pagamento', models.ForeignKey(help_text='Método de pagamento utilizado.', on_delete=django.db.models.deletion.PROTECT, related_name='pagamentos_venda', to='metodoPagamento.MetodoPagamento')),
                 ('venda', models.ForeignKey(help_text='Venda à qual este pagamento pertence.', on_delete=django.db.models.deletion.CASCADE, related_name='pagamentos', to='vendas.venda')),
             ],
             options={

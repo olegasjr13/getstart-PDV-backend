@@ -49,6 +49,7 @@ TENANT_APPS = (
     "vendas",
     "promocoes",
     "caixa",
+    "impressao",
     # (demais apps nas próximas sprints: produto, codigobarras, caixa, pdv, pagamentos, sync, etc.)
 )
 

@@ -1,5 +1,3 @@
-# fiscal/services/emissao_service.py
-
 from __future__ import annotations
 
 import logging
@@ -8,12 +6,14 @@ from dataclasses import dataclass
 from typing import Optional, Protocol, Dict, Any
 from uuid import UUID
 
+from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
 from django.contrib.auth import get_user_model
 from rest_framework.exceptions import NotFound, PermissionDenied, APIException
 
 from filial.models.filial_models import Filial
+from fiscal.services.nfce_payload_builder import NfcePayloadBuilder
 from terminal.models.terminal_models import Terminal
 from fiscal.models import NfcePreEmissao, NfceDocumento, NfceAuditoria
 from fiscal.services.numero_service import (
@@ -21,13 +21,36 @@ from fiscal.services.numero_service import (
     ERR_NO_PERMISSION,
 )
 from fiscal.sefaz_clients import SefazTechnicalError
-import hashlib
 import json
 
 logger = logging.getLogger("pdv.fiscal")
 
 User = get_user_model()
 
+def _hash_payload(payload) -> str:
+    """
+    Mantém compatibilidade com código/testes antigos.
+
+    Regras:
+      - Se payload for dict → usa diretamente para o hash.
+      - Se payload for string JSON → faz json.loads e usa o dict para o hash.
+      - Se string não for JSON → encapsula em {"raw": "<string>"} e hasheia isso.
+
+    O hash em si é calculado pela mesma função usada em todo o projeto:
+      NfcePayloadBuilder.gerar_hash(...)
+    """
+    from fiscal.services.nfce_payload_builder import NfcePayloadBuilder
+
+    if isinstance(payload, dict):
+        payload_dict = payload
+    else:
+        s = str(payload)
+        try:
+            payload_dict = json.loads(s)
+        except json.JSONDecodeError:
+            payload_dict = {"raw": s}
+
+    return NfcePayloadBuilder.gerar_hash(payload_dict)
 
 # ---------------------------------------------------------------------------
 # Tipagem do client SEFAZ (injeção de dependência)
@@ -147,18 +170,63 @@ def _make_dummy_chave_acesso() -> str:
     """
     # 1 char de prefixo + 43 chars de uuid → 44 caracteres
     return "C" + uuid.uuid4().hex[:43]
-def _hash_payload(payload: Any) -> str:
-    """
-    Gera um hash estável (SHA256) do payload enviado ao parceiro fiscal.
 
-    - Normaliza o JSON com sort_keys=True para ser independente da ordem das chaves.
-    - Se o payload não for serializável em JSON, usa str(payload) como fallback.
+
+def _gerar_payload_e_hash_para_pre_emissao(pre_emissao: NfcePreEmissao) -> tuple[object, str]:
     """
-    try:
-        normalized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    except TypeError:
-        normalized = str(payload)
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    Define de forma canônica o payload e o hash a serem persistidos no NfceDocumento.
+
+    Regras:
+
+      1) Se NfcePreEmissao.payload estiver preenchido:
+         - Usa esse payload como fonte da verdade (mantém compatibilidade com os
+           testes existentes e com o fluxo atual).
+         - O hash é calculado via _hash_payload(payload).
+
+      2) Se NÃO houver payload:
+         - Monta o payload a partir da Venda com NfcePayloadBuilder
+           (usando venda_id ou venda).
+         - payload_enviado será o dict retornado pelo builder.
+         - Hash calculado também via _hash_payload(payload_dict).
+
+      3) Se não houver payload nem referência à Venda:
+         - Levanta RuntimeError (cenário inconsistente de fato).
+    """
+
+    # ------------------------------------------------------------------
+    # 1) Caminho principal: usar payload já existente na pré-emissão
+    # ------------------------------------------------------------------
+    payload_raw = getattr(pre_emissao, "payload", None)
+
+    if payload_raw is not None:
+        hash_payload = _hash_payload(payload_raw)
+        # payload_enviado permanece exatamente o valor original (dict ou string)
+        return payload_raw, hash_payload
+
+    # ------------------------------------------------------------------
+    # 2) Fallback: montar payload a partir da Venda com o builder
+    # ------------------------------------------------------------------
+    Venda = apps.get_model("vendas", "Venda")
+
+    venda = None
+    venda_id = getattr(pre_emissao, "venda_id", None)
+
+    if venda_id is not None:
+        venda = Venda.objects.get(id=venda_id)
+    elif hasattr(pre_emissao, "venda"):
+        venda = pre_emissao.venda
+
+    if venda is None:
+        # Aqui é realmente um erro de consistência: nem payload, nem Venda.
+        raise RuntimeError("NfcePreEmissao não possui payload nem referência à Venda.")
+
+    builder = NfcePayloadBuilder(venda=venda)
+
+    payload_dict = builder.build()
+    hash_payload = _hash_payload(payload_dict)
+
+    # Nesse caso, payload_enviado será o dict do builder
+    return payload_dict, hash_payload
 
 
 # ---------------------------------------------------------------------------
@@ -229,10 +297,6 @@ def emitir_nfce(
         terminal_id = pre.terminal_id
         numero = pre.numero
         serie = pre.serie
-
-        # Payload enviado ao parceiro fiscal
-        payload_enviado = pre.payload
-        hash_payload_enviado = _hash_payload(payload_enviado)
 
         # -------------------------------------------------------------------
         # 2) Carrega Filial / Terminal
@@ -328,8 +392,15 @@ def emitir_nfce(
             )
             return _build_result_from_document(existing)
         print("DEBUG idempotência: nenhum documento existente, prosseguindo...")
+
         # -------------------------------------------------------------------
-        # 6) Chamada parceiro fiscal — tratamento diferenciado para falha técnica
+        # 6) Gera payload fiscal determinístico a partir da Venda
+        # -------------------------------------------------------------------
+        payload_enviado, hash_payload = _gerar_payload_e_hash_para_pre_emissao(pre)
+
+
+        # -------------------------------------------------------------------
+        # 7) Chamada parceiro fiscal — tratamento diferenciado para falha técnica
         # -------------------------------------------------------------------
         try:
             sefaz_resp = sefaz_client.emitir_nfce(pre_emissao=pre)
@@ -342,7 +413,7 @@ def emitir_nfce(
         uf = filial.uf
 
         # -------------------------------------------------------------------
-        # 6.A) Falha técnica → CONTINGÊNCIA PENDENTE
+        # 7.A) Falha técnica → CONTINGÊNCIA PENDENTE
         # -------------------------------------------------------------------
         if tech_error is not None:
             now = timezone.now()
@@ -373,9 +444,9 @@ def emitir_nfce(
                 contingencia_ativada_em=now,
                 contingencia_motivo=mensagem_tech,
                 contingencia_regularizada_em=None,
-                # campos novos – payload enviado ao parceiro
+                # payload determinístico gerado a partir da Venda
                 payload_enviado=payload_enviado,
-                hash_payload_enviado=hash_payload_enviado,
+                hash_payload_enviado=hash_payload,
             )
 
             NfceAuditoria.objects.create(
@@ -410,7 +481,7 @@ def emitir_nfce(
             return _build_result_from_document(doc)
 
         # -------------------------------------------------------------------
-        # 6.B) Emissão normal (autorizada / rejeitada)
+        # 7.B) Emissão normal (autorizada / rejeitada)
         # -------------------------------------------------------------------
         if sefaz_resp is None:
             # Defensivo: não deveria acontecer, mas evita quebrar o fluxo.
@@ -464,8 +535,9 @@ def emitir_nfce(
             contingencia_ativada_em=None,
             contingencia_motivo=None,
             contingencia_regularizada_em=None,
+            # payload determinístico gerado a partir da Venda
             payload_enviado=payload_enviado,
-            hash_payload_enviado=hash_payload_enviado,
+            hash_payload_enviado=hash_payload,
         )
 
         NfceAuditoria.objects.create(

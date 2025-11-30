@@ -1176,6 +1176,9 @@ def test_aplicar_desconto_total_venda_redistribui_proporcionalmente(two_tenants_
         assert venda.total_bruto == Decimal("100.00")
         assert venda.total_desconto == Decimal("10.00")
         assert venda.total_liquido == Decimal("90.00")
+        # Percentual global deve ser registrado (10 / 100 * 100 = 10%)
+        if hasattr(venda, "percentual_desconto_global"):
+            assert venda.percentual_desconto_global == Decimal("10.00")
 
         desconto_total_itens = item1.desconto + item2.desconto
         assert desconto_total_itens == Decimal("10.00")
@@ -1183,3 +1186,125 @@ def test_aplicar_desconto_total_venda_redistribui_proporcionalmente(two_tenants_
         # conferência aproximada da proporção (30/100 e 70/100)
         assert item1.desconto in (Decimal("3.00"), Decimal("2.99"), Decimal("3.01"))
         assert item2.desconto in (Decimal("7.00"), Decimal("6.99"), Decimal("7.01"))
+
+@pytest.mark.django_db(transaction=True)
+def test_aplicar_desconto_total_venda_nao_permite_segunda_vez(two_tenants_with_admins):
+    """
+    Cenário:
+    - Aplica um desconto total na venda.
+    - Tenta aplicar novamente.
+    - Resultado esperado:
+      * A segunda tentativa levanta DescontoNaoPermitidoError.
+    """
+    from django.apps import apps
+    from fiscal.models.ncm_models import NCM
+    from produtos.models.grupo_produtos_models import GrupoProduto
+    from produtos.models.unidade_medidas_models import UnidadeMedida
+    from usuario.models.usuario_models import UserPerfil
+
+    FilialModel = apps.get_model("filial", "Filial")
+    TerminalModel = apps.get_model("terminal", "Terminal")
+    ProdutoModel = apps.get_model("produtos", "Produto")
+    UserModel = apps.get_model("usuario", "User")
+    VendaModel = apps.get_model("vendas", "Venda")
+    VendaItemModel = apps.get_model("vendas", "VendaItem")
+    MotivoDescontoModel = apps.get_model("promocoes", "MotivoDesconto")
+
+    schema1 = two_tenants_with_admins["schema1"]
+
+    with schema_context(schema1):
+        filial = FilialModel.objects.first()
+        terminal = TerminalModel.objects.create(
+            filial=filial,
+            identificador="PDV-DESC-TOTAL-02",
+        )
+
+        perfil = UserPerfil.objects.create(
+            descricao="OPERADOR_DESC",
+            desconto_maximo_percentual=Decimal("20.00"),
+        )
+        operador = UserModel.objects.create_user(
+            username="operador_desc_total",
+            email="operador_desc_total@example.com",
+            password="123",
+            perfil=perfil,
+        )
+
+        grupo_produto = GrupoProduto.objects.create(
+            descricao="Grupo sem limite",
+            ativo=True,
+        )
+
+        ncm = NCM.objects.create(
+            descricao="NCM basico",
+            codigo="87089990",
+            ativo=True,
+        )
+
+        unidade = UnidadeMedida.objects.create(
+            descricao="Unidade",
+            sigla="UN",
+            ativo=True,
+        )
+
+        produto = ProdutoModel.objects.create(
+            descricao="Produto para desconto total 2",
+            preco_venda=Decimal("10.00"),
+            grupo=grupo_produto,
+            ncm_id=ncm.id,
+            unidade_comercial_id=unidade.id,
+            unidade_tributavel_id=unidade.id,
+            ativo=True,
+        )
+
+        venda = VendaModel.objects.create(
+            filial=filial,
+            terminal=terminal,
+            operador=operador,
+            total_bruto=Decimal("100.00"),
+            total_desconto=Decimal("0.00"),
+            total_liquido=Decimal("100.00"),
+        )
+
+        item = VendaItemModel.objects.create(
+            venda=venda,
+            produto=produto,
+            descricao=produto.descricao,
+            quantidade=Decimal("10.000"),
+            preco_unitario=Decimal("10.000000"),
+            total_bruto=Decimal("100.00"),
+            total_liquido=Decimal("100.00"),
+        )
+
+        motivo = MotivoDescontoModel.objects.create(
+            descricao="Desconto total da venda - teste 2",
+            ativo=True,
+        )
+
+        # Primeira aplicação - deve funcionar
+        DescontoService.aplicar_desconto_total_venda(
+            venda=venda,
+            valor_desconto=Decimal("10.00"),
+            operador=operador,
+            motivo=motivo,
+            metodo_pagamento=None,
+            aprovador=None,
+            operador_autenticado=True,
+            aprovador_autenticado=False,
+        )
+
+        venda.refresh_from_db()
+        assert venda.total_liquido == Decimal("90.00")
+
+        # Segunda aplicação - deve falhar
+        with pytest.raises(DescontoNaoPermitidoError):
+            DescontoService.aplicar_desconto_total_venda(
+                venda=venda,
+                valor_desconto=Decimal("5.00"),
+                operador=operador,
+                motivo=motivo,
+                metodo_pagamento=None,
+                aprovador=None,
+                operador_autenticado=True,
+                aprovador_autenticado=False,
+            )

@@ -64,6 +64,16 @@ def test_finalizar_venda_nfce_happy_path_autorizada(
             documento_fiscal_tipo="NFCE",
         )
 
+        # Simula venda paga (dinheiro/cartão/PIX etc. já registrados)
+        venda.total_pago = venda.total_liquido
+        venda.status = VendaStatus.PAGAMENTO_CONFIRMADO  # se esse status existir no enum
+        venda.save(update_fields=["total_pago", "status"])
+
+        finalizar_venda_e_emitir_nfce(
+            venda=venda,
+            operador=operador,
+        )
+
         class FakeNfceDoc:
             def __init__(self):
                 self.status = "autorizada"
@@ -349,6 +359,139 @@ def test_finalizar_venda_nfce_rejeitada_marca_erro_fiscal(
         assert getattr(venda, "codigo_erro_fiscal", None) == "999"
         assert getattr(venda, "mensagem_erro_fiscal", None) == "Rejeição de teste"
 
+# ---------------------------------------------------------------------
+# 5. Validação de flags do Terminal (CPF / identificação / vendedor)
+# ---------------------------------------------------------------------
+
+@pytest.mark.django_db(transaction=True)
+def test_finalizar_venda_nfce_exige_cpf_quando_terminal_solicita(
+    two_tenants_with_admins,
+    admin_user,
+):
+    schema1 = two_tenants_with_admins["schema1"]
+    admin_username = two_tenants_with_admins["admin_username_1"]
+
+    Filial, Terminal, Venda, User = _get_models()
+
+    with schema_context(schema1):
+        operador = admin_user(admin_username)
+        filial = Filial.objects.first()
+        assert filial is not None
+
+        terminal = Terminal.objects.create(
+            filial=filial,
+            identificador="PDV-CPF-01",
+            solicita_cpf_cliente=True,
+        )
+
+        venda = Venda.objects.create(
+            filial=filial,
+            terminal=terminal,
+            operador=operador,
+            total_bruto=Decimal("100.00"),
+            total_liquido=Decimal("100.00"),
+            total_pago=Decimal("100.00"),
+            status=VendaStatus.PAGAMENTO_CONFIRMADO,
+            documento_fiscal_tipo="NFCE",
+            cpf_na_nota=None,  # <= NÃO informado
+        )
+
+        with pytest.raises(ValidationError) as exc:
+            finalizar_venda_e_emitir_nfce(
+                venda=venda,
+                operador=operador,
+            )
+
+        msg = str(exc.value)
+        assert "CPF do cliente é obrigatório" in msg
+
+
+@pytest.mark.django_db(transaction=True)
+def test_finalizar_venda_nfce_exige_identificacao_quando_terminal_solicita(
+    two_tenants_with_admins,
+    admin_user,
+):
+    schema1 = two_tenants_with_admins["schema1"]
+    admin_username = two_tenants_with_admins["admin_username_1"]
+
+    Filial, Terminal, Venda, User = _get_models()
+
+    with schema_context(schema1):
+        operador = admin_user(admin_username)
+        filial = Filial.objects.first()
+        assert filial is not None
+
+        terminal = Terminal.objects.create(
+            filial=filial,
+            identificador="PDV-ID-01",
+            solicita_identificacao_cliente=True,
+        )
+
+        venda = Venda.objects.create(
+            filial=filial,
+            terminal=terminal,
+            operador=operador,
+            total_bruto=Decimal("50.00"),
+            total_liquido=Decimal("50.00"),
+            total_pago=Decimal("50.00"),
+            status=VendaStatus.PAGAMENTO_CONFIRMADO,
+            documento_fiscal_tipo="NFCE",
+            identificacao_cliente=None,  # <= NÃO informado
+        )
+
+        with pytest.raises(ValidationError) as exc:
+            finalizar_venda_e_emitir_nfce(
+                venda=venda,
+                operador=operador,
+            )
+
+        msg = str(exc.value)
+        assert "Identificação do cliente é obrigatória" in msg
+
+
+@pytest.mark.django_db(transaction=True)
+def test_finalizar_venda_nfce_exige_vendedor_quando_terminal_solicita(
+    two_tenants_with_admins,
+    admin_user,
+):
+    schema1 = two_tenants_with_admins["schema1"]
+    admin_username = two_tenants_with_admins["admin_username_1"]
+
+    Filial, Terminal, Venda, User = _get_models()
+
+    with schema_context(schema1):
+        operador = admin_user(admin_username)
+        filial = Filial.objects.first()
+        assert filial is not None
+
+        terminal = Terminal.objects.create(
+            filial=filial,
+            identificador="PDV-VEND-01",
+            solicita_vendedor=True,
+        )
+
+        venda = Venda.objects.create(
+            filial=filial,
+            terminal=terminal,
+            operador=operador,
+            total_bruto=Decimal("80.00"),
+            total_liquido=Decimal("80.00"),
+            total_pago=Decimal("80.00"),
+            status=VendaStatus.PAGAMENTO_CONFIRMADO,
+            documento_fiscal_tipo="NFCE",
+            vendedor=None,  # <= NÃO informado
+        )
+
+        with pytest.raises(ValidationError) as exc:
+            finalizar_venda_e_emitir_nfce(
+                venda=venda,
+                operador=operador,
+            )
+
+        msg = str(exc.value)
+        assert "Vendedor é obrigatório" in msg
+
+
 
 # ---------------------------------------------------------------------
 # 6. EXCEÇÃO INTERNA → ERRO_FISCAL + EXCEÇÃO PROPAGADA
@@ -416,3 +559,77 @@ def test_finalizar_venda_nfce_excecao_interna_marca_erro_e_propagacao(
         assert venda.status == VendaStatus.ERRO_FISCAL
         # Não sabemos exatamente a mensagem, mas deve haver algo registrado
         assert getattr(venda, "mensagem_erro_fiscal", None) not in (None, "")
+
+@pytest.mark.django_db(transaction=True)
+def test_finalizar_venda_nfce_nao_emite_quando_saldo_a_pagar_maior_que_zero(
+    two_tenants_with_admins,
+    admin_user,
+    monkeypatch,
+):
+    """
+    Cenário:
+      - Venda com total_liquido = 100,00.
+      - total_pago = 60,00 (saldo_a_pagar = 40,00).
+      - Por erro humano/sistema, status está como PAGAMENTO_CONFIRMADO.
+      - Chamamos finalizar_venda_e_emitir_nfce.
+
+    Esperado:
+      - ValidationError.
+      - emitir_nfce_para_venda NÃO é chamado.
+      - Status da venda permanece inalterado.
+    """
+    schema1 = two_tenants_with_admins["schema1"]
+    admin_username = two_tenants_with_admins["admin_username_1"]
+
+    Filial, Terminal, Venda, _User = _get_models()
+
+    with schema_context(schema1):
+        operador = admin_user(admin_username)
+        filial = Filial.objects.first()
+        assert filial is not None
+
+        terminal = Terminal.objects.create(
+            filial=filial,
+            identificador="PDV-SALDO-01",
+        )
+
+        venda = Venda.objects.create(
+            filial=filial,
+            terminal=terminal,
+            operador=operador,
+            tipo_venda="VENDA",
+            documento_fiscal_tipo="NFCE",
+            status=VendaStatus.PAGAMENTO_CONFIRMADO,  # <- bug de estado
+            total_bruto=Decimal("100.00"),
+            total_desconto=Decimal("0.00"),
+            total_liquido=Decimal("100.00"),
+            total_pago=Decimal("60.00"),   # só 60 pagos
+            total_troco=Decimal("0.00"),
+        )
+
+        # Se o modelo tiver propriedade saldo_a_pagar, ela deve refletir o cenário
+        if hasattr(venda, "saldo_a_pagar"):
+            assert venda.saldo_a_pagar == Decimal("40.00")
+
+        # Garantir que emitir_nfce_para_venda NÃO seja chamado
+        def fake_emitir_nfce_para_venda(*args, **kwargs):
+            raise AssertionError("emitir_nfce_para_venda NÃO deve ser chamado com saldo em aberto")
+
+        monkeypatch.setattr(
+            "fiscal.services.nfce_venda_service.emitir_nfce_para_venda",
+            fake_emitir_nfce_para_venda,
+        )
+
+        with pytest.raises(ValidationError) as excinfo:
+            finalizar_venda_e_emitir_nfce(
+                venda=venda,
+                operador=operador,
+                request_id=uuid.uuid4(),
+            )
+
+        assert "saldo em aberto" in str(excinfo.value).lower()
+
+        # Confere que a venda não foi alterada pelo fluxo
+        venda.refresh_from_db()
+        assert venda.status == VendaStatus.PAGAMENTO_CONFIRMADO
+        assert venda.total_pago == Decimal("60.00")

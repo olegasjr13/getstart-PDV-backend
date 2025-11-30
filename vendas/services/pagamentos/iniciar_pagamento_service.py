@@ -11,6 +11,7 @@ from django.forms import ValidationError
 
 from metodoPagamento.models.metodo_pagamento_models import MetodoPagamento
 from tef.models.tef_transacao_models import TefTransacao
+from tef.sanitizer import sanitize_tef_payload
 from usuario.models.usuario_models import User
 from vendas.models import Venda, VendaPagamento, StatusPagamento
 from vendas.services.pagamentos.validar_pagamento_service import (
@@ -129,6 +130,8 @@ def registrar_pagamento_service(
     raw_request: str | None = None,
     raw_response: str | None = None,
 ) -> VendaPagamento:
+    raw_request_sanitized = sanitize_tef_payload(raw_request)
+    raw_response_sanitized = sanitize_tef_payload(raw_response)
     """
     Registra o resultado de um pagamento TEF.
 
@@ -245,8 +248,8 @@ def registrar_pagamento_service(
             "mensagem_retorno": mensagem_retorno,
             "valor_confirmado": valor_confirmado,
             "valor_transacao": valor_confirmado,
-            "raw_request": raw_request,
-            "raw_response": raw_response,
+            "raw_request": raw_request_sanitized,
+            "raw_response": raw_response_sanitized,
         },
     )
 
@@ -258,8 +261,8 @@ def registrar_pagamento_service(
         transacao.mensagem_retorno = mensagem_retorno
         transacao.valor_confirmado = valor_confirmado
         transacao.valor_transacao = valor_confirmado
-        transacao.raw_request = raw_request
-        transacao.raw_response = raw_response
+        transacao.raw_request = raw_request_sanitized
+        transacao.raw_response = raw_response_sanitized
         transacao.save(
             update_fields=[
                 "nsu_sitef",

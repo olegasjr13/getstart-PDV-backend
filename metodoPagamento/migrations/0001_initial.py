@@ -50,7 +50,7 @@ class Migration(migrations.Migration):
                 ('created_at', models.DateTimeField(auto_now_add=True)),
                 ('updated_at', models.DateTimeField(auto_now=True)),
                 ('filial', models.ForeignKey(help_text='Filial em que o método de pagamento está disponível.', on_delete=django.db.models.deletion.CASCADE, related_name='filiais_metodos_pagamento', to='filial.filial')),
-                ('metodo_pagamento', models.ForeignKey(help_text='Método de pagamento disponível nesta filial.', on_delete=django.db.models.deletion.CASCADE, related_name='metodos_pagamento_filiais', to='metodoPagamento.metodopagamento')),
+                ('metodo_pagamento', models.ForeignKey(help_text='Método de pagamento disponível nesta filial.', on_delete=django.db.models.deletion.CASCADE, related_name='metodos_pagamento_filiais', to='metodoPagamento.MetodoPagamento')),
             ],
             options={
                 'verbose_name': 'Método de Pagamento por Filial',
