@@ -260,7 +260,7 @@ def registrar_pagamento_service(
         transacao.codigo_retorno = codigo_retorno
         transacao.mensagem_retorno = mensagem_retorno
         transacao.valor_confirmado = valor_confirmado
-        transacao.valor_transacao = valor_confirmado
+        #transacao.valor_transacao = valor_confirmado
         transacao.raw_request = raw_request_sanitized
         transacao.raw_response = raw_response_sanitized
         transacao.save(

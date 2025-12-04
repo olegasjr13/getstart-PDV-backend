@@ -135,22 +135,91 @@ class VendaStateMachine:
 
     # Atalhos opcionais para melhorar leitura nos services:
 
-    @classmethod
-    def para_aguardando_pagamento(cls, venda: Venda, **kwargs) -> None:
-        cls.mudar_status(venda, VendaStatus.AGUARDANDO_PAGAMENTO, **kwargs)
+    @staticmethod
+    def para_aguardando_emissao_fiscal(venda, motivo: str = "", save: bool = True):
+        anterior = venda.status
+        venda.status = VendaStatus.AGUARDANDO_EMISSAO_FISCAL
+        if save:
+            venda.save(update_fields=["status"])
+        logger.info(
+            "venda_status_transicao",
+            extra={
+                "venda_id": str(venda.id),
+                "de": anterior,
+                "para": VendaStatus.AGUARDANDO_EMISSAO_FISCAL,
+                "motivo": motivo,
+            },
+        )
 
-    @classmethod
-    def para_pagamento_confirmado(cls, venda: Venda, **kwargs) -> None:
-        cls.mudar_status(venda, VendaStatus.PAGAMENTO_CONFIRMADO, **kwargs)
+    @staticmethod
+    def para_finalizada(venda, motivo: str = "", save: bool = True):
+        anterior = venda.status
+        venda.status = VendaStatus.FINALIZADA
+        if save:
+            venda.save(update_fields=["status"])
+        logger.info(
+            "venda_status_transicao",
+            extra={
+                "venda_id": str(venda.id),
+                "de": anterior,
+                "para": VendaStatus.FINALIZADA,
+                "motivo": motivo,
+            },
+        )
 
-    @classmethod
-    def para_aguardando_emissao_fiscal(cls, venda: Venda, **kwargs) -> None:
-        cls.mudar_status(venda, VendaStatus.AGUARDANDO_EMISSAO_FISCAL, **kwargs)
+    @staticmethod
+    def para_erro_fiscal(venda, motivo: str = "", save: bool = True):
+        anterior = venda.status
+        venda.status = VendaStatus.ERRO_FISCAL
+        if save:
+            venda.save(update_fields=["status"])
+        logger.info(
+            "venda_status_transicao",
+            extra={
+                "venda_id": str(venda.id),
+                "de": anterior,
+                "para": VendaStatus.ERRO_FISCAL,
+                "motivo": motivo,
+            },
+        )
 
-    @classmethod
-    def para_finalizada(cls, venda: Venda, **kwargs) -> None:
-        cls.mudar_status(venda, VendaStatus.FINALIZADA, **kwargs)
+    # ============================================================
+    #   CANCELAMENTO (Fase 5B — ESTA É A PARTE QUE FALTAVA)
+    # ============================================================
 
-    @classmethod
-    def para_erro_fiscal(cls, venda: Venda, **kwargs) -> None:
-        cls.mudar_status(venda, VendaStatus.ERRO_FISCAL, **kwargs)
+    @staticmethod
+    def para_cancelada(venda, motivo: str = "", save: bool = True):
+        anterior = venda.status
+        venda.status = VendaStatus.CANCELADA
+        if save:
+            venda.save(update_fields=["status"])
+        logger.info(
+            "venda_status_transicao",
+            extra={
+                "venda_id": str(venda.id),
+                "de": anterior,
+                "para": VendaStatus.CANCELADA,
+                "motivo": motivo,
+            },
+        )
+
+    @staticmethod
+    def para_cancelamento_iniciado(venda, motivo: str = "", save: bool = True):
+        """
+        Estado opcional (apenas se seu projeto quiser registrar um estado intermediário).
+        Muitos PDVs usam AG_CANCELAMENTO (aguardando cancelamento).
+        Se não quiser usar, pode remover este método.
+        """
+        anterior = venda.status
+        venda.status = VendaStatus.AGUARDANDO_CANCELAMENTO
+        if save:
+            venda.save(update_fields=["status"])
+        logger.info(
+            "venda_status_transicao",
+            extra={
+                "venda_id": str(venda.id),
+                "de": anterior,
+                "para": VendaStatus.AGUARDANDO_CANCELAMENTO,
+                "motivo": motivo,
+            },
+        )

@@ -39,6 +39,8 @@ class VendaPagamento(models.Model):
     metodo_pagamento = models.ForeignKey(
         MetodoPagamento,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="pagamentos",
         help_text="Método de pagamento utilizado.",
     )

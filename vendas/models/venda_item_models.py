@@ -5,6 +5,7 @@ from django.db import models
 from django.core.exceptions import ValidationError
 
 from produtos.models.produtos_models import Produto
+from promocoes.models.motivo_desconto_models import MotivoDesconto
 from vendas.models.venda_models import Venda
 
 
@@ -199,9 +200,12 @@ class VendaItem(models.Model):
         default=Decimal("0.00"),
         help_text="Alíquota de IBS aplicada ao item.",
     )
-    motivo_desconto = models.TextField(
+    motivo_desconto = models.ForeignKey(
+        MotivoDesconto,
         null=True,
         blank=True,
+        on_delete=models.PROTECT,
+        related_name="itens_com_este_motivo",
         help_text="Motivo do desconto aplicado neste item.",
     )
 

@@ -24,6 +24,7 @@ def finalizar_venda_e_emitir_nfce(
     venda: Venda,
     operador: Optional[User] = None,
     request_id: Optional[Union[str, UUID]] = None,
+    sefaz_client=None,
 ):
     """
     Orquestra o fluxo:
@@ -204,6 +205,7 @@ def finalizar_venda_e_emitir_nfce(
             nfce_doc = emitir_nfce_para_venda(
                 venda=venda_db,
                 operador=operador,
+                sefaz_client=sefaz_client,
                 request_id=str(request_id) if request_id is not None else None,
             )
         except Exception as exc:

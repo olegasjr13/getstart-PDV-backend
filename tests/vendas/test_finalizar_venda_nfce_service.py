@@ -69,11 +69,6 @@ def test_finalizar_venda_nfce_happy_path_autorizada(
         venda.status = VendaStatus.PAGAMENTO_CONFIRMADO  # se esse status existir no enum
         venda.save(update_fields=["total_pago", "status"])
 
-        finalizar_venda_e_emitir_nfce(
-            venda=venda,
-            operador=operador,
-        )
-
         class FakeNfceDoc:
             def __init__(self):
                 self.status = "autorizada"

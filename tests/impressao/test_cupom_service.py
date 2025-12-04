@@ -1,5 +1,6 @@
 # tests/impressao/test_cupom_service.py
 from decimal import Decimal
+import uuid
 
 import pytest
 from django.apps import apps
@@ -68,8 +69,9 @@ def test_solicitar_impressao_cupom_venda_cria_registro_pendente(
             serie=1,
             numero=1,
             chave_acesso="12345678901234567890123456789012345678901234",
-            url_qrcode="https://sefaz.exemplo/qrcode",
+            #url_qrcode="https://sefaz.exemplo/qrcode",
             status="AUTORIZADA",
+            request_id=uuid.uuid4(),
         )
 
         registro = solicitar_impressao_cupom_venda(
@@ -135,8 +137,9 @@ def test_solicitar_impressao_cupom_venda_idempotente(
             serie=1,
             numero=99,
             chave_acesso="99999999999999999999999999999999999999999999",
-            url_qrcode="https://sefaz.exemplo/qrcode2",
+            #url_qrcode="https://sefaz.exemplo/qrcode2",
             status="AUTORIZADA",
+            request_id=uuid.uuid4(),
         )
 
         registro1 = solicitar_impressao_cupom_venda(

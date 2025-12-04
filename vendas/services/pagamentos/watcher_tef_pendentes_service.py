@@ -167,16 +167,16 @@ def _processar_pagamento_tef_pendente(
         )
 
     E que `resp` possua (como attr ou dict):
-      - autorizada: bool
+      - autorizada: bool (ou status textual equivalente)
+      - negada: bool   (opcional; se ausente, derivado do status textual)
       - finalizada: bool (ou inferido como True se não existir)
       - codigo_retorno: str (opcional)
       - mensagem_retorno: str (opcional)
       - valor_confirmado: Decimal | str | None
     """
-
     from decimal import Decimal
-
-    status_anterior = pagamento.status
+    from vendas.services.pagamentos.iniciar_pagamento_service import registrar_pagamento_service
+   
 
     def _get(obj: Any, attr: str, default: Any = None) -> Any:
         if hasattr(obj, attr):
@@ -202,7 +202,21 @@ def _processar_pagamento_tef_pendente(
         valor=pagamento.valor_solicitado,
     )
 
-    autorizada = bool(_get(resp, "autorizada", False))
+    status_raw = str(_get(resp, "status", "") or "").upper()
+
+    autorizada_flag = _get(resp, "autorizada", None)
+    negada_flag = _get(resp, "negada", None)
+
+    if autorizada_flag is None:
+        autorizada = status_raw in {"AUTORIZADA", "APROVADA", "APROVADO", "OK"}
+    else:
+        autorizada = bool(autorizada_flag)
+
+    if negada_flag is None:
+        negada = status_raw in {"NEGADA", "NEGADO", "RECUSADO", "CANCELADO"}
+    else:
+        negada = bool(negada_flag)
+
     finalizada = bool(_get(resp, "finalizada", True))
     codigo_retorno = _get(resp, "codigo_retorno") or _get(resp, "codigo")
     mensagem_retorno = _get(resp, "mensagem_retorno") or _get(resp, "mensagem")
@@ -212,7 +226,6 @@ def _processar_pagamento_tef_pendente(
     if valor_confirmado_raw is not None:
         valor_confirmado = Decimal(str(valor_confirmado_raw))
 
-    # Se a adquirente ainda considera transação pendente → mantemos
     if not finalizada:
         logger.info(
             "reconciliar_tef_ainda_pendente",
@@ -231,10 +244,12 @@ def _processar_pagamento_tef_pendente(
             "motivo": "Transação ainda pendente na adquirente.",
         }
 
-    # Se finalizada e autorizada → atualiza como AUTORIZADO
-    if autorizada:
+    # Finalizada + autorizada
+    if autorizada and not negada:
         registrar_pagamento_service(
             pagamento=pagamento,
+            operador=getattr(pagamento, "operador", None),
+            valor=valor_confirmado or pagamento.valor_solicitado,
             autorizado=True,
             nsu_sitef=nsu_sitef,
             nsu_host=nsu_host,
@@ -269,6 +284,8 @@ def _processar_pagamento_tef_pendente(
     # Finalizada e NÃO autorizada → NEGADA
     registrar_pagamento_service(
         pagamento=pagamento,
+        operador=getattr(pagamento, "operador", None),
+        valor=pagamento.valor_solicitado,
         autorizado=False,
         nsu_sitef=nsu_sitef,
         nsu_host=nsu_host,

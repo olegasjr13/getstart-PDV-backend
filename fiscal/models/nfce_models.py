@@ -107,12 +107,24 @@ class NfceDocumento(models.Model):
     # CAMPOS DE CONTINGÊNCIA NFC-e
     # =============================
     em_contingencia = models.BooleanField(default=False)
-
     contingencia_ativada_em = models.DateTimeField(null=True, blank=True)
-
     contingencia_motivo = models.CharField(max_length=255, null=True, blank=True)
-
     contingencia_regularizada_em = models.DateTimeField(null=True, blank=True)
+    
+    # =============================
+    # CAMPOS PARA REIMPRESSÃO
+    # =============================
+    url_danfe = models.URLField(
+        max_length=512,
+        null=True,
+        blank=True,
+        help_text="URL da DANFE NFC-e para reimpressão/envio.",
+    )
+    danfe_pdf_base64 = models.TextField(
+        null=True,
+        blank=True,
+        help_text="DANFE em PDF codificada em base64, quando armazenada.",
+    )
 
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)

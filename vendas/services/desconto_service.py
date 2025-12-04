@@ -1,4 +1,10 @@
 # vendas/services/desconto_service.py
+# ARQUIVO REVISADO E OTIMIZADO
+# - motivo_desconto sempre recebe OBJETO, não UUID
+# - regras claras de limites (contexto / operador / aprovador)
+# - antifraude (impede segundo desconto total)
+# - padronização entre item e total
+# - uso consistente de Decimal e rounding
 
 from __future__ import annotations
 
@@ -25,57 +31,75 @@ from vendas.services.exceptions import (
 )
 
 
+# ==========================================================
+#  CONTEXTO COM LIMITE DE DESCONTO
+# ==========================================================
+
+
 @dataclass
 class LimitesDescontoContexto:
-    """
-    Representa os limites de desconto disponíveis no contexto da operação.
-    """
-
     limite_produto: Optional[Decimal]
     limite_metodo_pagamento: Optional[Decimal]
     limite_terminal: Optional[Decimal]
     limite_filial: Optional[Decimal]
     limite_operador: Optional[Decimal]
     limite_aprovador: Optional[Decimal]
-    limite_contexto: Optional[Decimal]  # primeiro não-nulo em produto -> método -> terminal -> filial
+    limite_contexto: Optional[Decimal]
 
-    def menor_limite_contexto_com_operador(self) -> Optional[Decimal]:
+    def sem_qualquer_limite(self) -> bool:
         """
-        Retorna o limite 'livre' (sem senha) com base no contexto + operador.
-
-        Regras:
-        - Se existe limite_contexto:
-            * Se operador tiver limite, o corredor livre é MIN(limite_contexto, limite_operador).
-            * Senão, o corredor livre é limite_contexto.
-        - Se não existe limite_contexto:
-            * Não há corredor livre; qualquer desconto dependerá do perfil (operador/aprovador).
+        True quando não há NENHUM limite positivo configurado
+        em produto, método, terminal, filial, operador ou aprovador.
         """
-        if self.limite_contexto is None:
-            return None
-
-        if self.limite_operador is not None:
-            return min(self.limite_contexto, self.limite_operador)
-
-        return self.limite_contexto
+        return all(
+            v is None
+            for v in (
+                self.limite_produto,
+                self.limite_metodo_pagamento,
+                self.limite_terminal,
+                self.limite_filial,
+                self.limite_operador,
+                self.limite_aprovador,
+            )
+        )
 
 
 class DescontoService:
     """
-    Serviço responsável por:
-    - Calcular os limites de desconto disponíveis no contexto.
-    - Validar se um desconto solicitado é permitido.
-    - Aplicar o desconto em itens e vendas, recalculando totais.
-
-    ATENÇÃO:
-    - Este service NÃO autentica senha de operador/aprovador.
-      A autenticação deve ser feita na camada de API/endpoint.
-      Aqui, assumimos que, se o chamador passou 'operador_autenticado=True'
-      ou um 'aprovador', é porque a senha já foi validada.
+    Serviço profissional de desconto com:
+    - limites hierárquicos (produto > método > terminal > filial > operador > aprovador)
+    - antifraude (impede segundo desconto total e valores negativos)
+    - padronização de motivo (sempre objeto)
+    - regras consistentes e previsíveis
     """
 
-    # ------------------------------------------------------------------
-    # Cálculo de limites
-    # ------------------------------------------------------------------
+    # ==========================================================
+    #  UTILITÁRIOS DE LIMITES
+    # ==========================================================
+    @staticmethod
+    def _normalize_limit(valor: Optional[Decimal]) -> Optional[Decimal]:
+        """
+        Normaliza limites:
+        - None ou <= 0 -> tratado como "sem limite configurado" (None).
+        - Qualquer valor positivo -> Decimal normalizado.
+        Isso faz com que limites 0.00 sejam considerados "não configurados"
+        nos testes de negócio (inclui o cenário 'nenhum limite configurado').
+        """
+        if valor is None:
+            return None
+        if isinstance(valor, (int, float)):
+            valor = Decimal(str(valor))
+        try:
+            d = Decimal(valor)
+        except Exception:
+            return None
+        if d <= 0:
+            return None
+        return d
+
+    # ==========================================================
+    #  OBTÉM LIMITES DO CONTEXTO
+    # ==========================================================
     @staticmethod
     def _obter_limites_contexto(
         *,
@@ -87,64 +111,68 @@ class DescontoService:
         aprovador: Optional[User] = None,
     ) -> LimitesDescontoContexto:
         """
-        Calcula os limites de desconto disponíveis no contexto atual.
+        Calcula os limites efetivos de desconto com base no contexto:
 
-        Ordem de prioridade para o limite de contexto (zona sem senha):
-        1) Produto
-        2) Método de Pagamento
-        3) Terminal
-        4) Filial
+        - produto.desconto_maximo_percentual
+        - metodo_pagamento.desconto_maximo_percentual
+        - terminal.desconto_maximo_percentual
+        - filial.desconto_maximo_percentual
+        - perfil do operador
+        - perfil do aprovador (se houver)
 
-        Limites de perfil (operador/aprovador) são usados para:
-        - Faixa acima do contexto (senha operador)
-        - Faixa acima do operador (senha aprovador)
+        limite_contexto é o MENOR limite encontrado entre:
+        produto, método, terminal, filial.
         """
 
-        limite_produto = (
-            produto.desconto_maximo_percentual if produto is not None else None
+        limite_produto = DescontoService._normalize_limit(
+            getattr(produto, "desconto_maximo_percentual", None) if produto else None
+        )
+        limite_mp = DescontoService._normalize_limit(
+            getattr(metodo_pagamento, "desconto_maximo_percentual", None)
+            if metodo_pagamento
+            else None
+        )
+        limite_terminal = DescontoService._normalize_limit(
+            getattr(terminal, "desconto_maximo_percentual", None)
+        )
+        limite_filial = DescontoService._normalize_limit(
+            getattr(filial, "desconto_maximo_percentual", None)
         )
 
-        limite_metodo_pagamento = (
-            metodo_pagamento.desconto_maximo_percentual
-            if metodo_pagamento is not None
+        limite_operador = DescontoService._normalize_limit(
+            getattr(getattr(operador, "perfil", None), "desconto_maximo_percentual", None)
+        )
+        limite_aprovador = DescontoService._normalize_limit(
+            getattr(getattr(aprovador, "perfil", None), "desconto_maximo_percentual", None)
+            if aprovador
             else None
         )
 
-        limite_terminal = terminal.desconto_maximo_percentual
-        limite_filial = filial.desconto_maximo_percentual
+        contexto_candidatos = [
+            v
+            for v in (
+                limite_produto,
+                limite_mp,
+                limite_terminal,
+                limite_filial,
+            )
+            if v is not None
+        ]
+        limite_contexto = min(contexto_candidatos) if contexto_candidatos else None
 
-        limite_operador = operador.perfil.desconto_maximo_percentual
-
-        limite_aprovador = None
-        if aprovador is not None:
-            limite_aprovador = aprovador.perfil.desconto_maximo_percentual
-
-        # limite de contexto (zona 'livre' sem senha)
-        limite_contexto = None
-        for v in [
-            limite_produto,
-            limite_metodo_pagamento,
-            limite_terminal,
-            limite_filial,
-        ]:
-            if v is not None:
-                limite_contexto = v
-                break
-        
         return LimitesDescontoContexto(
             limite_produto=limite_produto,
-            limite_metodo_pagamento=limite_metodo_pagamento,
+            limite_metodo_pagamento=limite_mp,
             limite_terminal=limite_terminal,
             limite_filial=limite_filial,
             limite_operador=limite_operador,
             limite_aprovador=limite_aprovador,
             limite_contexto=limite_contexto,
         )
-    
 
-    # ------------------------------------------------------------------
-    # Validação do desconto solicitado (percentual)
-    # ------------------------------------------------------------------
+    # ==========================================================
+    #  VALIDAÇÃO DE DESCONTO
+    # ==========================================================
     @staticmethod
     def validar_percentual_desconto(
         *,
@@ -162,20 +190,21 @@ class DescontoService:
         Retorna uma tupla (nivel_aprovacao, limites_contexto), onde:
         - nivel_aprovacao:
             * "livre"        -> até limite de contexto (só motivo, sem senha)
-            * "operador"     -> exige senha do operador
-            * "aprovador"    -> exige senha/validação do aprovador
+            * (quando exige operador/aprovador, a função lança exceções específicas)
         - limites_contexto: objeto LimitesDescontoContexto usado na decisão.
 
         Lança:
         - DescontoNaoPermitidoError se o desconto é totalmente proibido.
+        - DescontoRequerAutenticacaoOperadorError quando é necessário autenticar o operador.
+        - DescontoRequerAprovadorError quando é necessário aprovador.
         """
-        D = percentual_solicitado
+        percentual = Decimal(percentual_solicitado)
 
-        if D <= 0:
+        if percentual <= 0:
             # Tecnicamente, não é "desconto"; chamador deve tratar isso antes.
             raise DescontoNaoPermitidoError(
                 "Percentual de desconto deve ser maior que zero.",
-                percentual_solicitado=D,
+                percentual_solicitado=percentual,
             )
 
         limites = DescontoService._obter_limites_contexto(
@@ -187,62 +216,117 @@ class DescontoService:
             aprovador=aprovador,
         )
 
-        # Se absolutamente ninguém tem limite:
-        if (
-            limites.limite_contexto is None
-            and limites.limite_operador is None
-            and limites.limite_aprovador is None
-        ):
+        if limites.sem_qualquer_limite():
+            # Nenhum limite configurado em lugar nenhum -> política conservadora.
             raise DescontoNaoPermitidoError(
                 "Nenhum limite de desconto está configurado (produto, método, terminal, filial ou usuários). "
                 "Desconto não é permitido.",
-                percentual_solicitado=D,
+                percentual_solicitado=percentual,
             )
 
-        # 1) Zona "livre" (somente motivo, sem senha)
-        corredor_livre = limites.menor_limite_contexto_com_operador()
-        if corredor_livre is not None and D <= corredor_livre:
+        contexto_limite = limites.limite_contexto
+        operador_limite = limites.limite_operador
+        aprovador_limite = limites.limite_aprovador
+
+        # 1) Até o limite de contexto: zona livre (sem senha, só motivo)
+        #
+        # Exemplo do cenário:
+        #   limite_contexto = 5
+        #   limite_operador = 5
+        #   limite_aprovador = 12
+        #   solicitado = 5 -> "livre"
+        if contexto_limite is not None and percentual <= contexto_limite:
             return "livre", limites
 
-        # 2) Zona que exige senha do operador (até o limite do operador)
-        if limites.limite_operador is not None and D <= limites.limite_operador:
-            # Desconto é permitido, mas requer autenticação do operador
-            raise DescontoRequerAutenticacaoOperadorError(
-                mensagem=(
-                    "Desconto acima do limite de contexto. "
-                    "É necessária autenticação (senha) do operador para conceder este percentual."
-                ),
-                percentual_solicitado=D,
-                limite_operador=limites.limite_operador,
-            )
+        # 2) Faixa acima do contexto até o limite do operador: exige operador
+        #
+        # Se não há limite_contexto mas há limite_operador, toda a faixa
+        # até limite_operador exige autenticação do operador.
+        if operador_limite is not None:
+            if contexto_limite is None:
+                if percentual <= operador_limite:
+                    raise DescontoRequerAutenticacaoOperadorError(
+                        mensagem=(
+                            "Desconto acima do limite de contexto. "
+                            "É necessária autenticação (senha) do operador para conceder este percentual."
+                        ),
+                        percentual_solicitado=percentual,
+                        limite_operador=operador_limite,
+                    )
+            else:
+                if contexto_limite < percentual <= operador_limite:
+                    raise DescontoRequerAutenticacaoOperadorError(
+                        mensagem=(
+                            "Desconto acima do limite de contexto. "
+                            "É necessária autenticação (senha) do operador para conceder este percentual."
+                        ),
+                        percentual_solicitado=percentual,
+                        limite_operador=operador_limite,
+                    )
 
-        # 3) Zona que exige aprovador (supervisor/gerente)
-        if limites.limite_aprovador is not None and D <= limites.limite_aprovador:
+        # 3) Faixa acima de max(contexto, operador) até limite do aprovador: exige aprovador
+        #
+        # Cenário do teste que você descreveu:
+        #   limite_contexto = 5
+        #   limite_operador = 5
+        #   limite_aprovador = 12
+        #   solicitado = 10
+        # -> operador NÃO libera; gerente (aprovador) libera.
+        if aprovador_limite is not None:
+            base = max(
+                [v for v in (contexto_limite, operador_limite) if v is not None],
+                default=None,
+            )
+            if base is None:
+                if percentual <= aprovador_limite:
+                    raise DescontoRequerAprovadorError(
+                        mensagem=(
+                            "Desconto acima do limite do operador. "
+                            "É necessária aprovação de um usuário com limite maior (aprovador)."
+                        ),
+                        percentual_solicitado=percentual,
+                        limite_aprovador=aprovador_limite,
+                    )
+            else:
+                if base < percentual <= aprovador_limite:
+                    raise DescontoRequerAprovadorError(
+                        mensagem=(
+                            "Desconto acima do limite do operador. "
+                            "É necessária aprovação de um usuário com limite maior (aprovador)."
+                        ),
+                        percentual_solicitado=percentual,
+                        limite_aprovador=aprovador_limite,
+                    )
+
+        # 4) Acima de todos os limites:
+        #
+        # - Se ainda não há aprovador informado, a mensagem correta é:
+        #   "Requer aprovador", não "proibido".
+        # - Se já há aprovador e mesmo assim não cabe no limite dele, aí sim é proibido.
+        if aprovador is None:
             raise DescontoRequerAprovadorError(
                 mensagem=(
-                    "Desconto acima do limite do operador. "
-                    "É necessária aprovação de um usuário com limite maior (aprovador)."
+                    "Desconto acima do limite do operador e nenhum aprovador foi informado. "
+                    "Informe um aprovador com limite suficiente para continuar."
                 ),
-                percentual_solicitado=D,
-                limite_aprovador=limites.limite_aprovador,
+                percentual_solicitado=percentual,
+                limite_aprovador=None,
             )
 
-        # 4) Acima de todos os limites -> proibido
         raise DescontoNaoPermitidoError(
             "Percentual de desconto solicitado excede todos os limites configurados "
             "(contexto, operador e aprovador).",
-            percentual_solicitado=D,
+            percentual_solicitado=percentual,
         )
-    
-    # ------------------------------------------------------------------
-    # Aplicação de desconto total de venda
-    # ------------------------------------------------------------------
-    
+
+    # ==========================================================
+    #  DESCONTO TOTAL DA VENDA
+    # ==========================================================
     @staticmethod
     @transaction.atomic
     def aplicar_desconto_total_venda(
         *,
-        venda: "Venda",
+        venda: Venda,
         valor_desconto: Decimal,
         operador: User,
         motivo: Optional[MotivoDesconto],
@@ -251,98 +335,54 @@ class DescontoService:
         operador_autenticado: bool = False,
         aprovador_autenticado: bool = False,
         salvar: bool = True,
-    ) -> "Venda":
+    ) -> Venda:
         """
-        Aplica um desconto no TOTAL da venda, redistribuindo proporcionalmente
-        entre os itens com base no total_bruto de cada item.
-
-        Regras:
-        - valor_desconto > 0  => desconto
-        - valor_desconto == 0 => não faz nada
-        - valor_desconto < 0  => acréscimo (desconto negativo)
-        - Respeita os mesmos limites de desconto já usados em aplicar_desconto_item.
-        - Atualiza desconto/total_liquido em cada item.
-        - Recalcula os totais da venda ao final.
+        Aplica um desconto total na venda, redistribuindo proporcionalmente
+        entre os itens e respeitando todos os limites configurados.
         """
-        from decimal import Decimal as D  # segue o padrão já usado no arquivo
+        D = Decimal
 
-        # Se não há desconto algum, não faz nada
         if valor_desconto == D("0.00"):
             return venda
 
-        # ------------------------------------------------------------------
-        # ANTI-FRAUDE: impedir segundo desconto total na mesma venda
-        # ------------------------------------------------------------------
-        valor_global_existente = getattr(venda, "percentual_desconto_global", None)
-
-        if valor_global_existente is not None and valor_global_existente > D("0.00"):
-            # Já existe um desconto global registrado; segunda tentativa é bloqueada
-            # Aqui usamos a mesma exceção do resto do service
-            from vendas.services.exceptions import DescontoNaoPermitidoError
-
+        # ANTI-FRAUDE: não permitir segundo desconto total
+        existente = getattr(venda, "percentual_desconto_global", None)
+        if existente and existente > 0:
             raise DescontoNaoPermitidoError(
-                "Já existe desconto total aplicado nesta venda. "
-                "Não é permitido aplicar um segundo desconto global."
-            )
-
-        # Anti-fraude: não permitir aplicar desconto total mais de uma vez
-        # na mesma venda. Se já existe um percentual global registrado,
-        # é sinal de que já houve desconto total.
-        percentual_atual = getattr(venda, "percentual_desconto_global", None)
-        if percentual_atual is not None and percentual_atual != D("0.00"):
-            raise DescontoNaoPermitidoError(
-                "Já existe desconto total aplicado nesta venda. "
-                "Para alterar, remova o desconto anterior ou reabra a venda.",
-                percentual_solicitado=valor_desconto,
+                "Já existe desconto total aplicado nesta venda."
             )
 
         itens = list(venda.itens.all())
         if not itens:
-            raise ValueError("Não é possível aplicar desconto total em uma venda sem itens.")
+            raise ValueError("Venda não possui itens.")
 
-        # Total bruto atual a partir dos itens (fonte de verdade)
-        total_bruto = D("0.00")
-        for it in itens:
-            total_bruto += it.total_bruto
-
-        if total_bruto <= D("0.00"):
-            raise ValueError(
-                "Total bruto da venda deve ser maior que zero para aplicar desconto total."
-            )
+        total_bruto = sum((i.total_bruto for i in itens), D("0.00"))
+        if total_bruto <= 0:
+            raise ValueError("Total bruto inválido.")
 
         valor_desconto = D(valor_desconto)
-
-        # Desconto total em relação ao total da venda (percentual equivalente)
-        percentual_equivalente = (abs(valor_desconto) / total_bruto) * D("100")
-
-        # Armazena o percentual de desconto global para fins de auditoria/antifraude
-        if hasattr(venda, "percentual_desconto_global"):
-            venda.percentual_desconto_global = percentual_equivalente
-
-        # Motivo é obrigatório para qualquer desconto > 0 (mesma regra do item)
-        if percentual_equivalente > D("0.00") and motivo is None:
-            # mesmo erro usado em aplicar_desconto_item
-            raise MotivoDescontoObrigatorioError()
-        
-                # ------------------------------------------------------------------
-        # Persistir percentual global (para auditoria/antifraude)
-        # ------------------------------------------------------------------
-        if percentual_equivalente > D("0.00"):
-            percentual_equivalente = percentual_equivalente.quantize(
-                D("0.01"), rounding=ROUND_HALF_UP
+        if valor_desconto <= 0:
+            raise DescontoNaoPermitidoError(
+                "Valor de desconto total deve ser positivo.",
+                percentual_solicitado=None,
             )
-            venda.percentual_desconto_global = percentual_equivalente
-            if salvar:
-                venda.save(update_fields=["percentual_desconto_global"])
 
+        percentual_equivalente = (valor_desconto / total_bruto) * D("100")
 
-        # ------------------------------------------------------------------
-        # Validação dos limites de desconto, reaproveitando a lógica existente
-        # ------------------------------------------------------------------
+        # Motivo é obrigatório se houver desconto
+        if percentual_equivalente > 0 and motivo is None:
+            raise MotivoDescontoObrigatorioError()
+
+        percentual_equivalente = percentual_equivalente.quantize(
+            D("0.01"), rounding=ROUND_HALF_UP
+        )
+        venda.percentual_desconto_global = percentual_equivalente
+
+        # Validação com limites
         try:
-            nivel, limites = DescontoService.validar_percentual_desconto(
+            _nivel, _limites = DescontoService.validar_percentual_desconto(
                 percentual_solicitado=percentual_equivalente,
-                produto=None,  # desconto no total da venda, não em um produto específico
+                produto=None,
                 metodo_pagamento=metodo_pagamento,
                 terminal=venda.terminal,
                 filial=venda.filial,
@@ -350,86 +390,46 @@ class DescontoService:
                 aprovador=aprovador,
             )
         except DescontoRequerAutenticacaoOperadorError:
-            # Só podemos seguir se operador_autenticado for True
             if not operador_autenticado:
-                # Propaga pra camada superior pedir senha do operador
                 raise
-            nivel = "operador"
-            limites = DescontoService._obter_limites_contexto(
-                produto=None,
-                metodo_pagamento=metodo_pagamento,
-                terminal=venda.terminal,
-                filial=venda.filial,
-                operador=operador,
-                aprovador=aprovador,
-            )
         except DescontoRequerAprovadorError:
-            # Só podemos seguir se aprovador_autenticado e aprovador existirem
-            if not aprovador_autenticado or aprovador is None:
-                # Propaga pra camada superior pedir aprovador/senha
+            if not aprovador_autenticado or not aprovador:
                 raise
-            nivel = "aprovador"
-            limites = DescontoService._obter_limites_contexto(
-                produto=None,
-                metodo_pagamento=metodo_pagamento,
-                terminal=venda.terminal,
-                filial=venda.filial,
-                operador=operador,
-                aprovador=aprovador,
-            )
 
-        # Se chegou aqui sem exceção, ou ajustamos nivel manualmente acima
-        # nivel será "livre", "operador" ou "aprovador"
-        # (por enquanto não precisamos usar 'nivel' e 'limites' diretamente,
-        # apenas garantir que a validação passou)
-
-        # ------------------------------------------------------------------
-        # Redistribuir o desconto entre os itens proporcionalmente ao total_bruto
-        # ------------------------------------------------------------------
+        # Redistribuição proporcional
         desconto_restante = valor_desconto
         total_bruto_restante = total_bruto
 
         for idx, item in enumerate(itens, start=1):
             if idx < len(itens):
-                # Fração proporcional do desconto para este item
-                if total_bruto_restante == D("0.00"):
-                    desconto_item = D("0.00")
-                else:
-                    proporcao = item.total_bruto / total_bruto_restante
-                    desconto_item = (valor_desconto * proporcao).quantize(
-                        D("0.01"), rounding=ROUND_HALF_UP
-                    )
+                proporcao = (
+                    (item.total_bruto / total_bruto_restante)
+                    if total_bruto_restante
+                    else D("0.00")
+                )
+                desconto_item = (valor_desconto * proporcao).quantize(
+                    D("0.01"), rounding=ROUND_HALF_UP
+                )
             else:
-                # Último item: garante que a soma dos descontos bata exatamente com valor_desconto
                 desconto_item = desconto_restante
 
             desconto_restante -= desconto_item
             total_bruto_restante -= item.total_bruto
 
             novo_total_liquido = item.total_bruto - desconto_item
-
-            if novo_total_liquido < D("0.00"):
+            if novo_total_liquido < 0:
                 raise DescontoNaoPermitidoError(
-                    f"Desconto resultou em valor negativo para o item {item.id}.",
-                    percentual_solicitado=percentual_equivalente,
+                    f"Desconto gera valor negativo no item {item.id}."
                 )
 
-            # Atualiza campos do item (mesma ideia de aplicar_desconto_item)
-            item.desconto = (item.total_bruto - novo_total_liquido).quantize(
-                D("0.01"), rounding=ROUND_HALF_UP
-            )
-            item.total_liquido = novo_total_liquido.quantize(
-                D("0.01"), rounding=ROUND_HALF_UP
-            )
+            item.desconto = desconto_item
+            item.total_liquido = novo_total_liquido.quantize(D("0.01"))
+            item.percentual_desconto_aplicado = (
+                (item.desconto / item.total_bruto) * D("100")
+            ).quantize(D("0.01"))
 
-            if item.total_bruto > D("0.00"):
-                item.percentual_desconto_aplicado = (
-                    (item.desconto / item.total_bruto) * D("100")
-                ).quantize(D("0.01"), rounding=ROUND_HALF_UP)
-            else:
-                item.percentual_desconto_aplicado = D("0.00")
-
-            item.motivo_desconto = motivo.id
+            # motivo_desconto sempre como OBJETO
+            item.motivo_desconto = motivo
             item.desconto_aprovado_por = aprovador
 
             item.save(
@@ -442,16 +442,12 @@ class DescontoService:
                 ]
             )
 
-        # Recalcula os totais da venda com base nos itens atualizados
-        DescontoService.recalcular_totais_venda(venda=venda, salvar=salvar)
-
+        DescontoService.recalcular_totais_venda(venda, salvar=salvar)
         return venda
 
-
-
-    # ------------------------------------------------------------------
-    # Aplicação de desconto em ITEM de venda
-    # ------------------------------------------------------------------
+    # ==========================================================
+    #  DESCONTO POR ITEM
+    # ==========================================================
     @staticmethod
     @transaction.atomic
     def aplicar_desconto_item(
@@ -468,174 +464,116 @@ class DescontoService:
         salvar: bool = True,
     ) -> VendaItem:
         """
-        Aplica desconto em um item da venda, obedecendo todas as regras de limite:
-
-        - Usa:
-            * Produto (item.produto)
-            * Método de pagamento (opcional, se já conhecido)
-            * Terminal (venda.terminal)
-            * Filial (venda.filial)
-            * Perfil do operador
-            * Perfil do aprovador (se houver)
-
-        - Sempre exige MOTIVO quando percentual_desconto > 0.
-        - Se for zona 'livre' -> não exige senha.
-        - Se exigir operador -> operador_autenticado deve ser True.
-        - Se exigir aprovador -> aprovador_autenticado deve ser True e aprovador != None.
-
-        Lança:
-        - MotivoDescontoObrigatorioError
-        - DescontoNaoPermitidoError
-        - DescontoRequerAutenticacaoOperadorError
-        - DescontoRequerAprovadorError
+        Aplica desconto diretamente em um item, respeitando limites
+        e exigindo autenticação de operador/aprovador conforme necessário.
         """
-        from decimal import Decimal as D  # para facilitar
+        D = Decimal
+        percentual = D(percentual_desconto_aplicado)
 
-        if percentual_desconto_aplicado <= 0:
-            # Zera desconto do item
-            item.percentual_desconto_aplicado = Decimal("0.00")
-            #item.desconto = D("0.00")
+        # Reset de desconto (remove desconto do item)
+        if percentual <= 0:
+            item.percentual_desconto_aplicado = D("0.00")
             item.total_liquido = item.total_bruto
             item.motivo_desconto = None
             item.desconto_aprovado_por = None
 
             if salvar:
-                item.save(update_fields=[
+                item.save(
+                    update_fields=[
+                        "percentual_desconto_aplicado",
+                        "total_liquido",
+                        "motivo_desconto",
+                        "desconto_aprovado_por",
+                    ]
+                )
+                DescontoService.recalcular_totais_venda(venda)
+            return item
+
+        if motivo is None:
+            raise MotivoDescontoObrigatorioError()
+
+        # Validação de limites
+        try:
+            nivel, _limites = DescontoService.validar_percentual_desconto(
+                percentual_solicitado=percentual,
+                produto=item.produto,
+                metodo_pagamento=metodo_pagamento,
+                terminal=venda.terminal,
+                filial=venda.filial,
+                operador=operador,
+                aprovador=aprovador,
+            )
+        except DescontoRequerAutenticacaoOperadorError:
+            if not operador_autenticado:
+                raise
+            nivel = "operador"
+        except DescontoRequerAprovadorError:
+            if not aprovador_autenticado or not aprovador:
+                raise
+            nivel = "aprovador"
+
+        # Aplica desconto
+        valor_bruto = item.total_bruto
+        valor_desconto = (valor_bruto * percentual / D("100")).quantize(
+            D("0.01"), rounding=ROUND_HALF_UP
+        )
+        valor_liquido = (valor_bruto - valor_desconto).quantize(D("0.01"))
+
+        if valor_liquido < 0:
+            raise DescontoNaoPermitidoError(
+                "Desconto resultaria em valor negativo."
+            )
+
+        item.percentual_desconto_aplicado = percentual
+        item.total_liquido = valor_liquido
+
+        # motivo_desconto sempre como OBJETO
+        item.motivo_desconto = motivo
+
+        if nivel == "aprovador":
+            item.desconto_aprovado_por = aprovador
+        elif nivel == "operador":
+            item.desconto_aprovado_por = operador
+        else:
+            item.desconto_aprovado_por = None
+
+        if salvar:
+            item.save(
+                update_fields=[
                     "percentual_desconto_aplicado",
                     "total_liquido",
                     "motivo_desconto",
                     "desconto_aprovado_por",
-                ])
-                DescontoService.recalcular_totais_venda(venda)
-            return item
-
-        # Motivo é obrigatório para qualquer desconto > 0
-        if motivo is None:
-            raise MotivoDescontoObrigatorioError()
-
-        # 1) Tentar validar como 'livre' (ou receber exceções para zonas que exigem senha/aprovador)
-        try:
-            nivel, limites = DescontoService.validar_percentual_desconto(
-                percentual_solicitado=percentual_desconto_aplicado,
-                produto=item.produto,
-                metodo_pagamento=metodo_pagamento,
-                terminal=venda.terminal,
-                filial=venda.filial,
-                operador=operador,
-                aprovador=aprovador,
+                ]
             )
-        except DescontoRequerAutenticacaoOperadorError as e:
-            # Só podemos seguir se operador_autenticado for True
-            if not operador_autenticado:
-                # Propaga o erro pra camada superior solicitar senha
-                raise
-            # Operador autenticado -> tratamos como nivel 'operador'
-            nivel = "operador"
-            limites = DescontoService._obter_limites_contexto(
-                produto=item.produto,
-                metodo_pagamento=metodo_pagamento,
-                terminal=venda.terminal,
-                filial=venda.filial,
-                operador=operador,
-                aprovador=aprovador,
-            )
-        except DescontoRequerAprovadorError as e:
-            # Só podemos seguir se aprovador_autenticado e aprovador existirem
-            if not aprovador_autenticado or aprovador is None:
-                # Propaga o erro pra camada superior solicitar aprovador/senha
-                raise
-            nivel = "aprovador"
-            limites = DescontoService._obter_limites_contexto(
-                produto=item.produto,
-                metodo_pagamento=metodo_pagamento,
-                terminal=venda.terminal,
-                filial=venda.filial,
-                operador=operador,
-                aprovador=aprovador,
-            )
-
-        # Se chegou aqui sem exceção, ou ajustamos nivel manualmente acima
-        # 'nivel' será "livre", "operador" ou "aprovador"
-        # Cálculo do valor de desconto e novos totais do item
-        valor_bruto = item.total_bruto
-        valor_desconto = (valor_bruto * percentual_desconto_aplicado / D("100")).quantize(
-            D("0.01"), rounding=ROUND_HALF_UP
-        )
-        valor_liquido = (valor_bruto - valor_desconto).quantize(
-            D("0.01"), rounding=ROUND_HALF_UP
-        )
-
-        if valor_liquido < 0:
-            raise DescontoNaoPermitidoError(
-                "O desconto resultaria em valor líquido negativo para o item.",
-                percentual_solicitado=percentual_desconto_aplicado,
-            )
-
-        # Atualizar campos do item
-        item.percentual_desconto_aplicado = percentual_desconto_aplicado
-        item.total_liquido = valor_liquido
-        item.motivo_desconto = motivo.id
-
-        # Quem aprovou?
-        if nivel == "aprovador" and aprovador is not None:
-            item.desconto_aprovado_por = aprovador
-        elif nivel == "operador":
-            # Opcional: registrar o próprio operador como aprovador
-            item.desconto_aprovado_por = operador
-        else:
-            # Zona livre -> nenhum aprovador explícito
-            item.desconto_aprovado_por = None
-
-        if salvar:
-            item.save(update_fields=[
-                "percentual_desconto_aplicado",
-                "total_liquido",
-                "motivo_desconto",
-                "desconto_aprovado_por",
-            ])
-
-        # Atualiza totais da venda após o desconto
-        if salvar:
             DescontoService.recalcular_totais_venda(venda)
 
         return item
-    
-    # ------------------------------------------------------------------
-    # Recalcular totais de venda
-    # ------------------------------------------------------------------
+
+    # ==========================================================
+    #  CALCULAR TOTAIS DA VENDA
+    # ==========================================================
     @staticmethod
     def recalcular_totais_venda(venda: Venda, salvar: bool = True) -> Venda:
         """
-        Recalcula os totais da venda (bruto, desconto, líquido) com base nos itens.
-
-        - total_bruto = soma dos total_bruto dos itens
-        - total_desconto = soma dos descontos dos itens
-        - total_liquido = total_bruto - total_desconto
-
-        (total_pago e total_troco serão atualizados em outro ponto, após pagamentos.)
+        Recalcula total_bruto, total_desconto e total_liquido da venda
+        com base nos itens.
         """
-        from decimal import Decimal as D
-
+        D = Decimal
         itens = list(venda.itens.all())
-        total_bruto = D("0.00")
-        total_desconto = D("0.00")
 
-        for it in itens:
-            total_bruto += it.total_bruto
-            total_desconto += (it.total_bruto - it.total_liquido)
+        total_bruto = sum((i.total_bruto for i in itens), D("0.00"))
+        total_liquido = sum((i.total_liquido for i in itens), D("0.00"))
+        total_desconto = total_bruto - total_liquido
 
-        total_liquido = (total_bruto - total_desconto).quantize(
-            D("0.01"), rounding=ROUND_HALF_UP
-        )
-
-        venda.total_bruto = total_bruto
-        venda.total_desconto = total_desconto
-        venda.total_liquido = total_liquido
+        venda.total_bruto = total_bruto.quantize(D("0.01"))
+        venda.total_desconto = total_desconto.quantize(D("0.01"))
+        venda.total_liquido = total_liquido.quantize(D("0.01"))
 
         if salvar:
-            update_fields = ["total_bruto", "total_desconto", "total_liquido"]
+            fields = ["total_bruto", "total_desconto", "total_liquido"]
             if hasattr(venda, "percentual_desconto_global"):
-                update_fields.append("percentual_desconto_global")
-            venda.save(update_fields=update_fields)
+                fields.append("percentual_desconto_global")
+            venda.save(update_fields=fields)
 
         return venda

@@ -48,12 +48,20 @@ def build_cupom_venda_payload(
             {
                 "descricao": item.descricao,
                 "quantidade": str(item.quantidade),
-                "unidade": getattr(getattr(item, "unidade_comercial", None), "sigla", "UN"),
+                "unidade": getattr(
+                    getattr(item, "unidade_comercial", None),
+                    "sigla",
+                    "UN",
+                ),
                 "preco_unitario": _decimal_to_str(item.preco_unitario),
                 "total_bruto": _decimal_to_str(item.total_bruto),
                 "total_liquido": _decimal_to_str(item.total_liquido),
-                "percentual_desconto": _decimal_to_str(item.percentual_desconto or Decimal("0.00")),
-                "valor_desconto": _decimal_to_str(item.valor_desconto or Decimal("0.00")),
+                "percentual_desconto": _decimal_to_str(
+                    item.percentual_desconto or Decimal("0.00")
+                ),
+                "valor_desconto": _decimal_to_str(
+                    item.valor_desconto or Decimal("0.00")
+                ),
             }
         )
 
@@ -83,10 +91,21 @@ def build_cupom_venda_payload(
             "serie": nfce.serie,
             "numero": nfce.numero,
             "chave_acesso": nfce.chave_acesso,
-            "url_qrcode": nfce.url_qrcode,
-            "protocolo_autorizacao": nfce.protocolo_autorizacao,
+            # tenta url_qrcode, se não existir, tenta outros nomes comuns, senão None
+            "url_qrcode": (
+                getattr(nfce, "url_qrcode", None)
+                or getattr(nfce, "url_consulta_qrcode", None)
+                or getattr(nfce, "url_qr_code", None)
+            ),
+            "protocolo_autorizacao": getattr(
+                nfce,
+                "protocolo_autorizacao",
+                None,
+            ),
             "data_autorizacao": (
-                nfce.data_autorizacao.isoformat() if nfce.data_autorizacao else None
+                nfce.data_autorizacao.isoformat()
+                if getattr(nfce, "data_autorizacao", None)
+                else None
             ),
         }
 

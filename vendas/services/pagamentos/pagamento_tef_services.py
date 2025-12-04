@@ -28,7 +28,7 @@ def iniciar_pagamento_tef_com_cliente(
     metodo_pagamento: MetodoPagamento,
     valor: Decimal,
     operador: User,
-    terminal: Optional[Terminal] = None,
+    terminal: Optional["Terminal"] = None,
     tef_client: TefClientProtocol,
 ) -> VendaPagamento:
     """
@@ -52,7 +52,7 @@ def iniciar_pagamento_tef_com_cliente(
 
     terminal = terminal or venda.terminal
 
-    # NOVO: validação de terminal.permite_tef (requisito do sprint)
+    # Valida se o terminal permite TEF
     if not getattr(terminal, "permite_tef", False):
         logger.info(
             "Tentativa de iniciar TEF em terminal que não permite TEF. venda_id=%s terminal_id=%s",
@@ -63,7 +63,8 @@ def iniciar_pagamento_tef_com_cliente(
 
     # Impede múltiplos TEFs pendentes para a mesma venda
     existe_pendente = venda.pagamentos.filter(
-        utiliza_tef=True, status=StatusPagamento.PENDENTE
+        utiliza_tef=True,
+        status=StatusPagamento.PENDENTE,
     ).exists()
     if existe_pendente:
         raise ValidationError(
@@ -79,7 +80,10 @@ def iniciar_pagamento_tef_com_cliente(
         terminal.id,
         operador.id,
     )
-    # Usa o orquestrador já existente para criar o pagamento PENDENTE
+
+    # Usa o orquestrador de pagamentos para criar o pagamento PENDENTE
+    from vendas.services.pagamentos.iniciar_pagamento_service import iniciar_pagamento
+
     pagamento = iniciar_pagamento(
         venda=venda,
         metodo_pagamento=metodo_pagamento,
@@ -106,7 +110,8 @@ def iniciar_pagamento_tef_com_cliente(
     result: TefIniciarResult = tef_client.iniciar_transacao(req)
 
     logger.info(
-        "Resultado da chamada de início TEF: pagamento_id=%s sucesso_comunicacao=%s nsu_sitef=%s nsu_host=%s codigo_retorno=%s mensagem_retorno=%s",
+        "Resultado da chamada de início TEF: pagamento_id=%s sucesso_comunicacao=%s "
+        "nsu_sitef=%s nsu_host=%s codigo_retorno=%s mensagem_retorno=%s",
         pagamento.id,
         result.sucesso_comunicacao,
         result.nsu_sitef,
@@ -129,13 +134,13 @@ def iniciar_pagamento_tef_com_cliente(
             "nsu_host": result.nsu_host,
             "codigo_retorno": result.codigo_retorno,
             "mensagem_retorno": result.mensagem_retorno,
-            "valor_transacao": result.valor_transacao,
+            # >>> CORREÇÃO AQUI: antes usava result.valor_transacao (inexistente)
+            "valor_transacao": req.valor,
             "raw_request": raw_request_sanitized,
             "raw_response": raw_response_sanitized,
         },
     )
 
-    # Se já existia, atualizamos campos relevantes
     if not _created:
         transacao.nsu_sitef = result.nsu_sitef
         transacao.nsu_host = result.nsu_host
@@ -153,7 +158,6 @@ def iniciar_pagamento_tef_com_cliente(
                 "raw_response",
             ]
         )
-
     # Importante: o status do pagamento continua PENDENTE aqui.
     # Só o registrar_pagamento_service vai marcar AUTORIZADO/NEGADO depois.
     return pagamento
